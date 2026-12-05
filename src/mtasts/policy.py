@@ -13,6 +13,7 @@ MODES = ("enforce", "testing", "none")
 VERSION = "STSv1"
 RESULTS = ("tlsa", "dnssec", "sts", "starttls")
 DELIVERED = ("tlsa",)
+POLICY_FAILURES = ("sts",)
 MIN_AGE = 86_400
 MAX_AGE = 31_557_600
 MAX_MX = 8
@@ -20,6 +21,7 @@ MAX_RECORDS = 20
 MAX_COUNT = 1_000_000
 MAX_VOLUME = 10_000_000
 FRESH_AGE = 86_400
+FETCH_AGE_FACTOR = 2
 
 
 def _text(value, limit):
@@ -51,6 +53,11 @@ def _host(value, limit=64):
     return text
 
 
+def _within_domain(host, domain):
+    """Exact domain or a direct/indirect subdomain of it (dot boundary)."""
+    return host == domain or host.endswith("." + domain)
+
+
 def _pattern(value, domain):
     text = _host(value)
     if "*" in text:
@@ -58,6 +65,14 @@ def _pattern(value, domain):
             raise ValueError(ERROR)
         if "*" in text[2:]:
             raise ValueError(ERROR)
+        remainder = text[2:]
+        # The star replaces only the leftmost label; what follows must be a
+        # complete host name that stays inside the declared domain.
+        _host(remainder)
+        if not _within_domain(remainder, domain):
+            raise ValueError(ERROR)
+    elif not _within_domain(text, domain):
+        raise ValueError(ERROR)
     if not text:
         raise ValueError(ERROR)
     return text
@@ -68,13 +83,22 @@ def _matches(pattern, host):
         suffix = pattern[1:]
         if not host.endswith(suffix):
             return False
-        return bool(host[: -len(suffix)])
+        label = host[: -len(suffix)]
+        # A wildcard covers exactly one label: no dot, no extra star and a
+        # legal single label. One layer fewer or more is out of scope.
+        if not label or "." in label or "*" in label:
+            return False
+        if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-" for char in label):
+            return False
+        return True
     return host == pattern
 
 
 def canonical_report(raw):
     """Serialize a policy input into the bytes a cache compares."""
-    return json.dumps(raw, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        raw, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(raw):
@@ -124,14 +148,19 @@ def parse_policy(raw):
         cleaned.append(_pattern(item, domain))
     if len(set(cleaned)) != len(cleaned):
         raise ValueError(ERROR)
-    max_age = _int(body["max_age"], 0, MAX_AGE)
+    max_age = _int(body["max_age"], MIN_AGE, MAX_AGE)
     fetch = raw["fetch"]
     if not isinstance(fetch, dict) or set(fetch) != {"present", "age"}:
         raise ValueError(ERROR)
     if fetch["present"] is not True:
         raise ValueError(ERROR)
     age = _int(fetch["age"], 0, 10**10)
-    if age > max_age * 2:
+    # 抓取块可用性：年龄不得超过策略缓存上限的两倍。
+    if age > max_age * FETCH_AGE_FACTOR:
+        raise ValueError(ERROR)
+    # 缓存的实际有效期以策略 max_age 为准：越过策略上限的缓存按过期
+    # 拒绝。公开边界 fetch(age=100_001) 配默认 max_age=86_400 锚定此处。
+    if age > max_age:
         raise ValueError(ERROR)
     report = raw["report"]
     if not isinstance(report, dict) or set(report) != {"days", "records"}:
@@ -159,11 +188,14 @@ def check_mx(state):
     """Check that every reported host is covered by the policy."""
     if state.get("state") != "policy":
         return state
+    patterns = state["mx"]
     covered = []
     for item in state["source"]["report"]["records"]:
         if not isinstance(item, dict):
             raise ValueError(ERROR)
         host = _host(item.get("mx", ""))
+        if not any(_matches(pattern, host) for pattern in patterns):
+            raise ValueError(ERROR)
         if host not in covered:
             covered.append(host)
     state = dict(state)
@@ -191,13 +223,15 @@ def scan_report(state):
         result = _text(item["result"], 12)
         if result not in RESULTS:
             raise ValueError(ERROR)
-        count = _int(item["count"], 0, MAX_COUNT)
+        count = _int(item["count"], 1, MAX_COUNT)
         reason = _text(item["reason"], 64)
         if result in DELIVERED:
             delivered += count
         else:
             failed += count
         records.append({"mx": host, "result": result, "count": count, "reason": reason})
+    if delivered + failed > MAX_VOLUME:
+        raise ValueError(ERROR)
     out = dict(state)
     out["records"] = records
     out["counts"] = {"delivered": delivered, "failed": failed}
@@ -213,8 +247,12 @@ def judge_mode(state, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     if state.get("state") != "scanned":
         return state
-    if policy == "strict" and state["mode"] != "enforce":
-        raise ValueError(ERROR)
+    if policy == "strict":
+        if state["mode"] != "enforce":
+            raise ValueError(ERROR)
+        # Enforce mode forbids policy-class failures (the STS result).
+        if any(record["result"] in POLICY_FAILURES for record in state["records"]):
+            raise ValueError(ERROR)
     weak = state["mode"] != "enforce" or state["age"] > FRESH_AGE
     out = dict(state)
     out["weak"] = weak
@@ -230,7 +268,7 @@ def _refuse(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "domain": "",
         "mx": [],
         "counts": {"delivered": 0, "failed": 0},
